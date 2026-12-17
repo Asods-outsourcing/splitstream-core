@@ -30,6 +30,7 @@ through `Events::publish` with a topic tuple and a data payload; the payload is
 | `get_cycle_info` | none | `cycle_id: u64` → `Option<CycleInfo>` | `root`, `total_amount`, `posted_at`, `claims_started`, `replaced`. | — |
 | `get_cycle_root` | none | `cycle_id: u64` → `Option<BytesN<32>>` | Stored Merkle root, or `None` when unposted. Matches `get_cycle_info().root` before and after replacement. | — |
 | `has_claimed` | none | `cycle_id: u64, contributor: Address` → `bool` | Whether this contributor has claimed for this cycle. | — |
+| `get_claim_context` | none | `cycle_id: u64, contributor: Address` → `ClaimContext` | Single-snapshot read: `root`, `total_amount`, `posted_at`, `claims_open`, `claimed`, `balance`. No writes and no TTL bump. | — |
 | `get_vesting` | none | `contributor: Address` → `Option<VestingData>` | `total`, `claimed`, `start_ledger`, `duration_ledgers`. | — |
 | `get_fixed_shares` | none | — → `Vec<(Address, u32)>` | The configured split list; empty when never configured. | — |
 | `get_total_credited` | none | — → `i128` | Sum of every contributor's outstanding pull-payment balance. | — |
@@ -86,6 +87,21 @@ Notes:
 - `get_total_credited` and `get_vesting_reserved` are the liability ledger the
   sweep cap is derived from. They live in instance storage and are maintained
   transactionally with the balance writes they track.
+
+### Event topic constants
+
+Every topic is a public constant in `contracts/vault/src/types.rs` and an emit
+site uses the constant. Topic strings are frozen ABI:
+`EVENT_INITIALIZED`, `EVENT_DEPOSIT`, `EVENT_CYCLE_POSTED`,
+`EVENT_CYCLE_ROOT_REPLACED`, `EVENT_CLAIM_CREDITED`, `EVENT_WITHDRAWN`,
+`EVENT_FIXED_SHARES_CONFIGURED`, `EVENT_FIXED_DISTRIBUTED`,
+`EVENT_VESTING_CREATED`, `EVENT_VESTED_CLAIMED`, `EVENT_SWEEP_REQUESTED`,
+`EVENT_SWEEP_EXECUTED`, `EVENT_SWEEP_CANCELLED`.
+
+Example client check: `get_claim_context(1, contributor)` returns `root`,
+`claims_open`, `claimed` and `balance` in one simulation. Before this view a
+client needed separate calls to `get_cycle_info`, `has_claimed` and
+`get_balance`; after, one call returns the same snapshot.
 
 ## Errors
 

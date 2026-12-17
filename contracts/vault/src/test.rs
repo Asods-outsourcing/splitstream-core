@@ -16,7 +16,7 @@ use soroban_sdk::{
 use crate::errors::SplitStreamError;
 use crate::merkle::{hash_pair, leaf_hash, verify_proof};
 use crate::sweep::SWEEP_TIMELOCK_SECS;
-use crate::types::CHALLENGE_WINDOW_SECS;
+use crate::types::{CHALLENGE_WINDOW_SECS, EVENT_DEPOSIT};
 use crate::{SplitStreamVault, SplitStreamVaultClient};
 
 /// Test fixture: an initialized vault backed by a mintable SAC.
@@ -154,7 +154,12 @@ mod deposit_claims {
                 &t.env,
                 (
                     t.contract_id.clone(),
-                    (Symbol::new(&t.env, "deposit"), t.admin.clone(), 1_000_i128).into_val(&t.env),
+                    (
+                        Symbol::new(&t.env, EVENT_DEPOSIT),
+                        t.admin.clone(),
+                        1_000_i128
+                    )
+                        .into_val(&t.env),
                     ().into_val(&t.env),
                 )
             ]
