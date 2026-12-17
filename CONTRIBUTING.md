@@ -82,3 +82,7 @@ Do not allowlist directories or add an entry without a reason.
   replacement.
 - Run `cargo test --workspace` and keep `cargo clippy --all-targets` clean
   before opening a PR.
+
+## Stale policy
+
+Issues are marked stale after 90 days and closed after 120 days.
