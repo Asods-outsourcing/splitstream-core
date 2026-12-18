@@ -902,6 +902,90 @@ mod solvency {
         );
         assert_eq!(t.client().get_total_credited(), 100);
     }
+
+    #[test]
+    fn zero_amount_claim_succeeds_and_marks_claimed() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        // Manifest with one zero-amount contributor: they still appear in the tree.
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 0)]);
+        t.client().post_cycle_root(&1, &root, &0);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Zero claim succeeds.
+        t.client()
+            .credit_claim(&t.admin, &1, &0, proof_for(&claims, &t.admin));
+
+        // has_claimed is true even though amount was zero.
+        assert!(t.client().has_claimed(&1, &t.admin));
+
+        // Balance changes by zero (stays zero).
+        assert_eq!(t.client().get_balance(&t.admin), 0);
+
+        // Total credited also stays zero.
+        assert_eq!(t.client().get_total_credited(), 0);
+
+        // The claim does not exceed the cycle cap (zero <= zero).
+        // No CycleTotalExceeded error was raised, so this passes implicitly.
+    }
+
+    #[test]
+    fn zero_amount_claim_in_mixed_cycle() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        // Mixed manifest: some contributors with points, one with zero.
+        let (root, claims) = build_manifest(
+            &t.env,
+            &[
+                (t.admin.clone(), 0),
+                (t.oracle.clone(), 500),
+            ],
+        );
+        t.client().post_cycle_root(&1, &root, &500);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Zero claim from admin succeeds.
+        t.client()
+            .credit_claim(&t.admin, &1, &0, proof_for(&claims, &t.admin));
+        assert!(t.client().has_claimed(&1, &t.admin));
+        assert_eq!(t.client().get_balance(&t.admin), 0);
+
+        // Oracle can then claim their 500.
+        t.client()
+            .credit_claim(&t.oracle, &1, &500, proof_for(&claims, &t.oracle));
+        assert!(t.client().has_claimed(&1, &t.oracle));
+        assert_eq!(t.client().get_balance(&t.oracle), 500);
+        assert_eq!(t.client().get_total_credited(), 500);
+    }
+
+    #[test]
+    fn zero_claim_does_not_exceed_cycle_cap() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        // Cycle cap is zero; zero claims fit within it.
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 0)]);
+        t.client().post_cycle_root(&1, &root, &0);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Should succeed without CycleTotalExceeded.
+        t.client()
+            .credit_claim(&t.admin, &1, &0, proof_for(&claims, &t.admin));
+
+        // Add another zero-amount contributor to the same cycle.
+        let contrib2 = Address::generate(&t.env);
+        let (root2, claims2) = build_manifest(&t.env, &[(contrib2.clone(), 0)]);
+
+        // Replace the root to add a second zero-amount contributor.
+        t.client().challenge_and_replace_root(&1, &root2, &0);
+
+        // Second zero claim also succeeds, still within cap.
+        t.client()
+            .credit_claim(&contrib2, &1, &0, proof_for(&claims2, &contrib2));
+        assert_eq!(t.client().get_total_credited(), 0);
+    }
 }
 mod auth {
     use super::*;

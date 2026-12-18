@@ -16,7 +16,7 @@ through `Events::publish` with a topic tuple and a data payload; the payload is
 | `deposit` | `from` | `from: Address, amount: i128` | Pulls `amount` of the token from `from` into the vault. Rejects `amount <= 0` with `InvalidAmount`. | `deposit(from, amount)` |
 | `post_cycle_root` | oracle | `cycle_id: u64, root: BytesN<32>, total_amount: i128` | Posts a cycle's manifest root. One post per cycle; rejects a repeat with `CycleAlreadyPosted`. Starts the challenge window at the current ledger timestamp. | `cycle_posted(cycle_id, root, total_amount)` |
 | `challenge_and_replace_root` | admin | `cycle_id: u64, new_root: BytesN<32>, new_total_amount: i128` | Replaces a cycle root once, inside the 24h window. Preserves `posted_at`. See [protocol mechanics](protocol-mechanics.md#the-challenge-window). | `cycle_root_replaced(cycle_id, new_root, new_total_amount)` |
-| `credit_claim` | contributor | `contributor: Address, cycle_id: u64, amount: i128, proof: Vec<BytesN<32>>` | Verifies the Merkle proof against the current root and credits the pull-payment balance. Rejects claims before the window closes, double claims, bad proofs, and cumulative claims above the cycle's `total_amount` (`CycleTotalExceeded`). Sets `claims_started`, locking the root. Bumps instance TTL. | `claim_credited(contributor, cycle_id, amount)` |
+| `credit_claim` | contributor | `contributor: Address, cycle_id: u64, amount: i128, proof: Vec<BytesN<32>>` | Verifies the Merkle proof against the current root and credits the pull-payment balance. Accepts `amount >= 0`; rejects negative amounts with `InvalidAmount`. Rejects claims before the window closes, double claims, bad proofs, and cumulative claims above the cycle's `total_amount` (`CycleTotalExceeded`). Zero-value claims succeed: they mark the cycle as claimed but add zero to the balance and do not exceed the cap. Sets `claims_started`, locking the root. Bumps instance TTL. | `claim_credited(contributor, cycle_id, amount)` |
 | `withdraw` | contributor | `contributor: Address` | Pays out the full claimable balance. Zeroes the stored balance and drops the `CreditedTotal` liability before the token transfer (checks-effects-interactions). Rejects an empty balance with `InsufficientBalance`. Bumps instance TTL. | `withdrawn(contributor, balance)` |
 | `configure_fixed_shares` | admin | `shares: Vec<(Address, u32)>` | Validates and stores the basis-point share list. Rejects more than `MAX_FIXED_SHARES` (32) recipients with `TooManyFixedShares`, and a sum other than 10 000 with `InvalidShareTotal`. Bumps instance TTL. | `fixed_shares_configured(shares)`; data payload is the share list, topic is the bare symbol |
 | `distribute_fixed` | oracle | `amount: i128` | Credits each recipient `amount * bps / 10_000`. Rejects `amount <= 0` with `InvalidAmount`. Empty share list is a no-op. Bumps instance TTL. | `fixed_distributed(address, share)` once per recipient |
@@ -79,7 +79,9 @@ Notes:
 - `credit_claim` verifies the proof against the root **and** tracks
   `CycleClaimedTotal(cycle_id)`: cumulative claims may not exceed
   `total_amount`, so a root whose leaves sum higher than the posted total cannot
-  over-pay.
+  over-pay. Zero-value leaves are supported: a contributor with `amount = 0` can
+  successfully claim, marking the cycle as claimed without crediting any balance.
+  This allows cycles with zero-point contributors to be fully settled.
 - Instance TTL is bumped by every state-changing function: `initialize`,
   `deposit`, `post_cycle_root`, `challenge_and_replace_root`, `credit_claim`,
   `withdraw`, `configure_fixed_shares`, `distribute_fixed`,
