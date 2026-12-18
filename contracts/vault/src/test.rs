@@ -1508,3 +1508,193 @@ mod cycle_root_and_ttl {
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
     }
 }
+
+mod claim_validity_independent_of_sequence {
+    use super::*;
+
+    /// Test that claim validity is gated by **timestamp**, not ledger sequence.
+    ///
+    /// From SECURITY.md, Invariant #1:
+    /// "A posted root is not claimable until 24h have elapsed since `posted_at`
+    /// — the dispute window is enforced in `credit_claim`, not just advised by
+    /// the UI."
+    ///
+    /// From README.md:
+    /// "The challenge window and sweep timelock are measured in ledger
+    /// **timestamps** (seconds), not ledger sequence numbers, per the spec."
+    ///
+    /// This test suite demonstrates that:
+    /// - A claim at the same timestamp but different ledger sequences yields
+    ///   the same result.
+    /// - Advancing the ledger sequence alone does not open the claim window.
+    /// - Advancing the timestamp alone does open it.
+    #[test]
+    fn same_claim_at_different_sequences_with_same_timestamp_returns_same_result() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        let (root, claims) =
+            build_manifest(&t.env, &[(t.admin.clone(), 100), (t.oracle.clone(), 200)]);
+
+        // Post the cycle root at sequence 1, timestamp 1_000_000
+        t.env.ledger().set_sequence_number(1);
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().post_cycle_root(&1, &root, &300);
+
+        // Attempt claim at sequence 500, still timestamp 1_000_000
+        // (before the 24h window elapses)
+        t.env.ledger().set_sequence_number(500);
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+
+        // Attempt claim at sequence 1_000, still timestamp 1_000_000
+        t.env.ledger().set_sequence_number(1_000);
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+
+        // Attempt claim at sequence 1_000_000, still timestamp 1_000_000
+        t.env.ledger().set_sequence_number(1_000_000);
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+
+        // Now advance **only the timestamp** to 1_000_000 + CHALLENGE_WINDOW_SECS
+        // Keep sequence at 1_000_000.
+        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
+        t.client()
+            .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
+        assert_eq!(t.client().get_balance(&t.admin), 100);
+
+        // Verify: second user at same timestamp but different sequence succeeds too.
+        t.env.ledger().set_sequence_number(1_000_001);
+        t.client()
+            .credit_claim(&t.oracle, &1, &200, proof_for(&claims, &t.oracle));
+        assert_eq!(t.client().get_balance(&t.oracle), 200);
+    }
+
+    /// Test that advancing only the ledger sequence does NOT open the claim window.
+    #[test]
+    fn advancing_ledger_sequence_alone_does_not_open_claim_window() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
+
+        // Post at sequence 1, timestamp 1_000_000
+        t.env.ledger().set_sequence_number(1);
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().post_cycle_root(&1, &root, &100);
+
+        // Leap to sequence 1_000_000, **but keep timestamp at 1_000_000**
+        t.env.ledger().set_sequence_number(1_000_000);
+        // (timestamp unchanged at 1_000_000)
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+
+        // Even at sequence 1_000_000_000, timestamp still matters.
+        t.env.ledger().set_sequence_number(1_000_000_000);
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+    }
+
+    /// Test that advancing only the timestamp DOES open the claim window.
+    #[test]
+    fn advancing_timestamp_alone_opens_claim_window() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
+
+        // Post at a fixed sequence but arbitrary starting timestamp
+        t.env.ledger().set_sequence_number(100);
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().post_cycle_root(&1, &root, &100);
+
+        // Attempt at same sequence, insufficient timestamp
+        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS - 1);
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
+        );
+
+        // Advance timestamp to the boundary (without changing sequence)
+        t.env.ledger().set_timestamp(1_000_000 + CHALLENGE_WINDOW_SECS);
+        t.client()
+            .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
+        assert_eq!(t.client().get_balance(&t.admin), 100);
+    }
+
+    /// Test that the same claim at ledger sequences 1, 1_000 and 1_000_000
+    /// with the same timestamp returns the same result.
+    #[test]
+    fn same_claim_at_sequences_1_1000_1000000_with_same_timestamp() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+
+        // Set up the same manifest three times.
+        let (root, claims) =
+            build_manifest(&t.env, &[(t.admin.clone(), 100), (t.oracle.clone(), 200)]);
+
+        // Scenario 1: sequence 1
+        {
+            t.env.ledger().set_sequence_number(1);
+            t.env.ledger().set_timestamp(2_000_000);
+            t.client().post_cycle_root(&1, &root, &300);
+            t.env.ledger().set_timestamp(2_000_000 + CHALLENGE_WINDOW_SECS);
+            t.client()
+                .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
+            assert_eq!(t.client().get_balance(&t.admin), 100);
+        }
+
+        // Clear admin's balance for the next scenario
+        t.client().withdraw(&t.admin);
+        assert_eq!(t.client().get_balance(&t.admin), 0);
+
+        // Scenario 2: sequence 1_000, same timestamp boundary
+        {
+            let (root2, claims2) =
+                build_manifest(&t.env, &[(t.admin.clone(), 100), (t.oracle.clone(), 200)]);
+            t.env.ledger().set_sequence_number(1_000);
+            t.env.ledger().set_timestamp(3_000_000);
+            t.client().post_cycle_root(&2, &root2, &300);
+            t.env.ledger().set_timestamp(3_000_000 + CHALLENGE_WINDOW_SECS);
+            t.client()
+                .credit_claim(&t.admin, &2, &100, proof_for(&claims2, &t.admin));
+            assert_eq!(t.client().get_balance(&t.admin), 100);
+        }
+
+        // Clear admin's balance for the next scenario
+        t.client().withdraw(&t.admin);
+        assert_eq!(t.client().get_balance(&t.admin), 0);
+
+        // Scenario 3: sequence 1_000_000, same timestamp boundary
+        {
+            let (root3, claims3) =
+                build_manifest(&t.env, &[(t.admin.clone(), 100), (t.oracle.clone(), 200)]);
+            t.env.ledger().set_sequence_number(1_000_000);
+            t.env.ledger().set_timestamp(4_000_000);
+            t.client().post_cycle_root(&3, &root3, &300);
+            t.env.ledger().set_timestamp(4_000_000 + CHALLENGE_WINDOW_SECS);
+            t.client()
+                .credit_claim(&t.admin, &3, &100, proof_for(&claims3, &t.admin));
+            assert_eq!(t.client().get_balance(&t.admin), 100);
+        }
+
+        // All scenarios yielded the same result: balance = 100.
+    }
+}
