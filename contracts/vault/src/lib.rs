@@ -219,6 +219,9 @@ impl SplitStreamVault {
     /// Prove a `(contributor, amount)` entry against the current cycle root
     /// and credit the contributor's pull-payment balance.
     ///
+    /// Returns the credited amount (the `amount` argument) on success. Error
+    /// paths and the `claim_credited` event are unchanged.
+    ///
     /// Enforces the challenge window: claims are rejected until 24h have
     /// elapsed since `posted_at`. The first successful claim sets
     /// `claims_started`, making the root final.
@@ -228,7 +231,7 @@ impl SplitStreamVault {
         cycle_id: u64,
         amount: i128,
         proof: Vec<BytesN<32>>,
-    ) -> Result<(), SplitStreamError> {
+    ) -> Result<i128, SplitStreamError> {
         claims::credit_claim(&env, &contributor, cycle_id, amount, &proof)
     }
 
@@ -443,6 +446,18 @@ impl SplitStreamVault {
 
     // ── View functions (read-only, no auth) ────────────────────────────────
 
+    /// Stored admin address. Returns `NotInitialized` (1) before `initialize`.
+    /// Read-only: no storage writes, no TTL bump and no event.
+    pub fn get_admin(env: Env) -> Result<Address, SplitStreamError> {
+        storage::get_admin(&env)
+    }
+
+    /// Stored oracle address. Returns `NotInitialized` (1) before `initialize`.
+    /// Read-only: no storage writes, no TTL bump and no event.
+    pub fn get_oracle(env: Env) -> Result<Address, SplitStreamError> {
+        storage::get_oracle(&env)
+    }
+
     /// Claimable pull-payment balance for a contributor.
     pub fn get_balance(env: Env, contributor: Address) -> i128 {
         storage::get_balance(&env, &contributor)
@@ -513,9 +528,23 @@ impl SplitStreamVault {
         storage::get_vesting(&env, &contributor)
     }
 
+    /// Remaining amount still owed under a contributor's vesting schedule
+    /// (`total - claimed`, floored at zero); `0` when there is no schedule.
+    /// Read-only: no storage writes, no TTL bump and no event.
+    pub fn get_vesting_remaining(env: Env, contributor: Address) -> i128 {
+        vesting::get_vesting_remaining(&env, &contributor)
+    }
+
     /// The configured fixed split list.
     pub fn get_fixed_shares(env: Env) -> Vec<(Address, u32)> {
         storage::get_fixed_shares(&env)
+    }
+
+    /// A single recipient's basis points in the fixed split list, or `None`
+    /// when shares are unconfigured or the recipient is absent. Consistent
+    /// with `get_fixed_shares`; read-only (no TTL bump, no event).
+    pub fn get_fixed_share(env: Env, recipient: Address) -> Option<u32> {
+        fixed_split::get_fixed_share(&env, &recipient)
     }
 
     /// Sum of every contributor's outstanding pull-payment balance.

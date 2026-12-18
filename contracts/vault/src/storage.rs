@@ -116,6 +116,8 @@ pub fn is_initialized(env: &Env) -> bool {
     env.storage().instance().has(&DataKey::Admin)
 }
 
+/// Stored admin address, or `NotInitialized` before `initialize`. Backs both
+/// the admin-gated paths and the read-only `get_admin` view.
 pub fn get_admin(env: &Env) -> Result<Address, SplitStreamError> {
     env.storage()
         .instance()

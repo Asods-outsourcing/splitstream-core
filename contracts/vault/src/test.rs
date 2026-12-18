@@ -275,13 +275,60 @@ mod deposit_claims {
         t.client().post_cycle_root(&1, &root, &1_000);
         t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
 
-        t.client()
-            .credit_claim(&t.admin, &1, &400, proof_for(&claims, &t.admin));
+        assert_eq!(
+            t.client()
+                .credit_claim(&t.admin, &1, &400, proof_for(&claims, &t.admin)),
+            400
+        );
         assert_eq!(t.client().get_balance(&t.admin), 400);
 
         t.client().withdraw(&t.admin);
         assert_eq!(t.client().get_balance(&t.admin), 0);
         assert_eq!(t.token_balance(&t.admin), 400);
+    }
+
+    #[test]
+    fn credit_claim_returns_the_credited_amount() {
+        let t = setup();
+        fund_vault(&t, 10_000);
+        let (root, claims) =
+            build_manifest(&t.env, &[(t.admin.clone(), 400), (t.oracle.clone(), 600)]);
+        t.client().post_cycle_root(&1, &root, &1_000);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Each successful claim returns the input amount, for the first and
+        // the second contributor alike.
+        assert_eq!(
+            t.client()
+                .credit_claim(&t.admin, &1, &400, proof_for(&claims, &t.admin)),
+            400
+        );
+        assert_eq!(
+            t.client()
+                .credit_claim(&t.oracle, &1, &600, proof_for(&claims, &t.oracle)),
+            600
+        );
+        assert_eq!(t.client().get_balance(&t.admin), 400);
+        assert_eq!(t.client().get_balance(&t.oracle), 600);
+
+        // A second cycle on the same contributor returns its own amount, and
+        // the pull-payment balance accumulates.
+        let (root2, claims2) = build_manifest(&t.env, &[(t.admin.clone(), 250)]);
+        t.client().post_cycle_root(&2, &root2, &250);
+        t.env.ledger().set_timestamp(2 * CHALLENGE_WINDOW_SECS);
+        assert_eq!(
+            t.client()
+                .credit_claim(&t.admin, &2, &250, proof_for(&claims2, &t.admin)),
+            250
+        );
+        assert_eq!(t.client().get_balance(&t.admin), 650);
+
+        // Error paths are unchanged and never return a credited amount.
+        assert_eq!(
+            t.client()
+                .try_credit_claim(&t.admin, &1, &400, proof_for(&claims, &t.admin)),
+            Err(Ok(SplitStreamError::AlreadyClaimed))
+        );
     }
 
     #[test]
@@ -545,6 +592,43 @@ mod fixed_vesting_sweep {
     }
 
     #[test]
+    fn get_fixed_share_lookups_match_the_share_list() {
+        let t = setup();
+        let stranger = Address::generate(&t.env);
+
+        // Unconfigured list: None for every address.
+        assert_eq!(t.client().get_fixed_share(&t.admin), None);
+        assert_eq!(t.client().get_fixed_share(&stranger), None);
+        assert!(t.client().get_fixed_shares().is_empty());
+
+        let shares = vec![
+            &t.env,
+            (t.admin.clone(), 5_000_u32),
+            (t.oracle.clone(), 3_000_u32),
+            (t.contract_id.clone(), 2_000_u32),
+        ];
+        t.client().configure_fixed_shares(&shares);
+
+        // Present recipients resolve to their exact basis points.
+        assert_eq!(t.client().get_fixed_share(&t.admin), Some(5_000));
+        assert_eq!(t.client().get_fixed_share(&t.oracle), Some(3_000));
+        assert_eq!(t.client().get_fixed_share(&t.contract_id), Some(2_000));
+        // Absent recipient resolves to None.
+        assert_eq!(t.client().get_fixed_share(&stranger), None);
+
+        // Consistent with get_fixed_shares for every configured entry.
+        for (address, bps) in t.client().get_fixed_shares().iter() {
+            assert_eq!(t.client().get_fixed_share(&address), Some(bps));
+        }
+
+        // Re-configuring keeps the lookup consistent with the new list.
+        let updated = vec![&t.env, (t.admin.clone(), 10_000_u32)];
+        t.client().configure_fixed_shares(&updated);
+        assert_eq!(t.client().get_fixed_share(&t.admin), Some(10_000));
+        assert_eq!(t.client().get_fixed_share(&t.oracle), None);
+    }
+
+    #[test]
     fn distribute_fixed_credits_basis_point_shares() {
         let t = setup();
         let shares = vec![
@@ -675,6 +759,45 @@ mod fixed_vesting_sweep {
             t.client().try_claim_vested(&t.admin),
             Err(Ok(SplitStreamError::NoVestingSchedule))
         );
+    }
+
+    #[test]
+    fn get_vesting_remaining_tracks_total_minus_claimed() {
+        let t = setup();
+        let stranger = Address::generate(&t.env);
+        // No schedule: documented default is 0, not an error.
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 0);
+        assert_eq!(t.client().get_vesting_remaining(&stranger), 0);
+
+        fund_vault(&t, 10_000);
+        t.env.ledger().set_sequence_number(100);
+        t.client().create_vesting(&t.admin, &1_000, &100);
+
+        // Nothing claimed yet: the whole schedule is remaining.
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 1_000);
+
+        t.env.ledger().set_sequence_number(150);
+        assert_eq!(t.client().claim_vested(&t.admin), 500);
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 500);
+        // Matches the canonical formula total - claimed.
+        let schedule = t.client().get_vesting(&t.admin).unwrap();
+        assert_eq!(
+            t.client().get_vesting_remaining(&t.admin),
+            schedule.total - schedule.claimed
+        );
+
+        t.env.ledger().set_sequence_number(200);
+        assert_eq!(t.client().claim_vested(&t.admin), 500);
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 0);
+        // Fully claimed stays 0 and never goes negative.
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 0);
+
+        // A re-created schedule with total == claimed leaves nothing
+        // outstanding (0, not negative).
+        t.env.ledger().set_sequence_number(300);
+        t.client().create_vesting(&t.admin, &1_000, &100);
+        assert_eq!(t.client().get_vesting_remaining(&t.admin), 0);
+        assert_eq!(t.client().claim_vested(&t.admin), 0);
     }
 
     #[test]
@@ -2055,5 +2178,66 @@ mod cycle_root_and_ttl {
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
         client.accept_admin();
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
+    }
+}
+
+mod views {
+    use super::*;
+    use crate::storage::INSTANCE_TTL_LEDGERS;
+
+    #[test]
+    fn get_admin_and_get_oracle_return_the_stored_addresses() {
+        let t = setup();
+        assert_eq!(t.client().get_admin(), t.admin);
+        assert_eq!(t.client().get_oracle(), t.oracle);
+        assert_ne!(t.admin, t.oracle);
+    }
+
+    #[test]
+    fn get_admin_and_get_oracle_report_not_initialized() {
+        let env = Env::default();
+        let contract_id = env.register(SplitStreamVault, ());
+        let client = SplitStreamVaultClient::new(&env, &contract_id);
+        assert_eq!(
+            client.try_get_admin(),
+            Err(Ok(SplitStreamError::NotInitialized))
+        );
+        assert_eq!(
+            client.try_get_oracle(),
+            Err(Ok(SplitStreamError::NotInitialized))
+        );
+    }
+
+    #[test]
+    fn read_only_views_emit_no_events_and_leave_the_instance_ttl_untouched() {
+        let t = setup();
+        let client = t.client();
+        let ttl = || {
+            t.env
+                .as_contract(&t.contract_id, || t.env.storage().instance().get_ttl())
+        };
+
+        // Warm up state for the vesting / fixed-share / admin views.
+        let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
+        client.configure_fixed_shares(&shares);
+        client.create_vesting(&t.admin, &100, &10);
+        let ttl_before = ttl();
+        assert!(ttl_before >= INSTANCE_TTL_LEDGERS);
+
+        assert_eq!(client.get_vesting_remaining(&t.admin), 100);
+        assert!(t.env.events().all().events().is_empty());
+        assert_eq!(ttl(), ttl_before);
+
+        assert_eq!(client.get_fixed_share(&t.admin), Some(10_000));
+        assert!(t.env.events().all().events().is_empty());
+        assert_eq!(ttl(), ttl_before);
+
+        assert_eq!(client.get_admin(), t.admin);
+        assert!(t.env.events().all().events().is_empty());
+        assert_eq!(ttl(), ttl_before);
+
+        assert_eq!(client.get_oracle(), t.oracle);
+        assert!(t.env.events().all().events().is_empty());
+        assert_eq!(ttl(), ttl_before);
     }
 }
