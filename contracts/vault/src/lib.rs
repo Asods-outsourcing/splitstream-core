@@ -96,7 +96,7 @@ impl SplitStreamVault {
         let token = storage::get_token(&env)?;
         from.require_auth();
         storage::bump_instance(&env);
-        if amount <= 0 {
+        if amount <= 0 || amount < storage::get_min_deposit(&env) {
             return Err(SplitStreamError::InvalidAmount);
         }
 
@@ -125,15 +125,18 @@ impl SplitStreamVault {
             return Err(SplitStreamError::CycleAlreadyPosted);
         }
 
+        let posted_at = env.ledger().timestamp();
         let info = types::CycleInfo {
             root: root.clone(),
             total_amount,
-            posted_at: env.ledger().timestamp(),
+            posted_at,
             claims_started: false,
             replaced: false,
         };
         storage::set_cycle_info(&env, cycle_id, &info);
 
+        // Topic fields keep the original first three fields; posted_at is the
+        // data payload so existing indexers reading the topic tuple still work.
         env.events().publish(
             (
                 Symbol::new(&env, EVENT_CYCLE_POSTED),
@@ -141,7 +144,7 @@ impl SplitStreamVault {
                 root.clone(),
                 total_amount,
             ),
-            (),
+            posted_at,
         );
         Ok(())
     }
@@ -212,6 +215,20 @@ impl SplitStreamVault {
         proof: Vec<BytesN<32>>,
     ) -> Result<(), SplitStreamError> {
         claims::credit_claim(&env, &contributor, cycle_id, amount, &proof)
+    }
+
+    /// Set the minimum deposit accepted by `deposit` (admin-only). Default 0.
+    pub fn set_min_deposit(env: Env, amount: i128) -> Result<(), SplitStreamError> {
+        let admin = storage::get_admin(&env)?;
+        admin.require_auth();
+        storage::bump_instance(&env);
+        if amount < 0 {
+            return Err(SplitStreamError::InvalidAmount);
+        }
+        storage::set_min_deposit(&env, amount);
+        env.events()
+            .publish((Symbol::new(&env, "min_deposit_set"), amount), ());
+        Ok(())
     }
 
     /// Withdraw the contributor's full claimable balance.
