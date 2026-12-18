@@ -823,6 +823,67 @@ mod fixed_vesting_sweep {
             Err(Ok(SplitStreamError::InvalidAmount))
         );
     }
+
+    #[test]
+    fn sweep_request_respects_reserved_funds_after_long_ledger_jump() {
+        // Test that credited balances and vesting reserves remain protected
+        // even if a sweep request survives for an extended period without
+        // execution or cancellation. The reserved-funds check is not time-based,
+        // so it should enforce the balance constraint regardless of when the
+        // request was originally made.
+        let t = setup();
+        fund_vault(&t, 10_000);
+        let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
+        t.client().configure_fixed_shares(&shares);
+        t.client().distribute_fixed(&1_000);
+
+        // Request a sweep of more than available free funds.
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().request_sweep(&t.oracle, &9_500);
+
+        // Jump the ledger timestamp far into the future (well beyond any
+        // per-request expiry timeout, simulating a long-dormant request).
+        // The timelock has long elapsed, but the balance constraint remains.
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + 365 * 24 * 60 * 60); // ~1 year later
+
+        // The sweep still cannot execute because it would take reserved funds.
+        assert_eq!(
+            t.client().try_execute_sweep(),
+            Err(Ok(SplitStreamError::InsufficientFreeFunds))
+        );
+
+        // Withdraw the credited balance to free up funds.
+        t.client().withdraw(&t.admin);
+
+        // Now the sweep can execute even after the long jump.
+        t.client().execute_sweep();
+        assert_eq!(t.token_balance(&t.oracle), 9_500);
+    }
+
+    #[test]
+    fn sweep_cancel_works_after_long_ledger_jump() {
+        // Test that cancelling a sweep request works even after a significant
+        // time has elapsed. This exercises idempotency and the absence of a
+        // per-request hard expiry.
+        let t = setup();
+        fund_vault(&t, 10_000);
+        t.env.ledger().set_timestamp(1_000_000);
+        t.client().request_sweep(&t.oracle, &5_000);
+
+        // Jump far into the future.
+        t.env
+            .ledger()
+            .set_timestamp(1_000_000 + 180 * 24 * 60 * 60); // ~180 days later
+
+        // Cancel should still work and clear the old request.
+        t.client().cancel_sweep();
+        assert_eq!(
+            t.client().try_execute_sweep(),
+            Err(Ok(SplitStreamError::NoSweepPending))
+        );
+    }
 }
 mod solvency {
     use super::*;
