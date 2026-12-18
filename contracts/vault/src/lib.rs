@@ -364,6 +364,21 @@ impl SplitStreamVault {
         storage::get_vesting_reserved(&env)
     }
 
+    /// One-call liability snapshot: `credited_total` (pull-payment balances),
+    /// `vesting_reserved` (unvested schedule remaining) and their saturating
+    /// `total`. Matches `get_total_credited()` and `get_vesting_reserved()`
+    /// without straddling two invocations. Read-only: no storage writes and no
+    /// TTL bump.
+    pub fn get_liabilities(env: Env) -> Liabilities {
+        let credited_total = storage::get_credited_total(&env);
+        let vesting_reserved = storage::get_vesting_reserved(&env);
+        Liabilities {
+            credited_total,
+            vesting_reserved,
+            total: credited_total.saturating_add(vesting_reserved),
+        }
+    }
+
     /// Token balance the vault actually controls: credited balances plus
     /// vesting liability are excluded, so this is the most `execute_sweep`
     /// can move. Floored at zero, since an under-funded vault owes more than

@@ -100,6 +100,22 @@ pub struct ContractMetadata {
     pub author: String,
 }
 
+/// One-call liability snapshot for solvency monitoring.
+///
+/// `CreditedTotal` and `VestingReserved` are stored separately in instance
+/// storage; reading them through one invocation ensures the reported position
+/// cannot straddle two ledger states.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Liabilities {
+    /// Sum of every contributor's outstanding pull-payment balance.
+    pub credited_total: i128,
+    /// Amount still owed under vesting schedules (`sum(total - claimed)`).
+    pub vesting_reserved: i128,
+    /// Saturating sum of `credited_total` and `vesting_reserved`.
+    pub total: i128,
+}
+
 /// Batch read snapshot for SDK claim checks (single invocation, no TTL bump).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
