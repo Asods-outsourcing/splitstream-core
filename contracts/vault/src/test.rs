@@ -1424,3 +1424,126 @@ mod cycle_root_and_ttl {
         assert!(ttl() >= INSTANCE_TTL_LEDGERS);
     }
 }
+
+mod claim_budget {
+    use super::*;
+
+    /// Build a balanced tree with `leaf_count` leaves and generate a manifest.
+    /// `leaf_count` must be a power of two.
+    fn build_large_manifest(
+        env: &Env,
+        leaf_count: usize,
+    ) -> (BytesN<32>, std::vec::Vec<(Address, i128, Vec<BytesN<32>>)>) {
+        assert!(leaf_count.is_power_of_two(), "leaf_count must be a power of two");
+        let mut entries = std::vec::Vec::with_capacity(leaf_count);
+        for i in 0..leaf_count {
+            entries.push((Address::generate(env), (i + 1) as i128));
+        }
+        build_manifest(env, &entries)
+    }
+
+    /// Measure and verify budget for claiming from a large tree.
+    fn measure_claim_budget(leaf_count: usize, expected_depth: usize) {
+        let t = setup();
+        fund_vault(&t, 10_000_000);
+
+        let (root, claims) = build_large_manifest(&t.env, leaf_count);
+        let total: i128 = claims.iter().map(|(_, amt, _)| amt).sum();
+        t.client().post_cycle_root(&1, &root, &total);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Pick the first contributor (deterministic across runs).
+        let (contributor, amount, proof) = &claims[0];
+        assert_eq!(proof.len(), expected_depth, "proof depth mismatch");
+
+        // Measure the cost of credit_claim.
+        t.env.cost_estimate().budget().reset_tracker();
+        t.client()
+            .credit_claim(contributor, &1, amount, proof);
+        let cpu = t.env.cost_estimate().budget().cpu_instruction_cost();
+        let mem = t.env.cost_estimate().budget().memory_bytes_cost();
+
+        std::println!(
+            "claim_budget (leaves={}, depth={}): cpu={} instructions, mem={} bytes",
+            leaf_count, expected_depth, cpu, mem
+        );
+
+        // Mainnet transaction budget: 100M instructions, 40MB memory.
+        // These bounds are conservative to ensure we stay well inside budget
+        // even with many claims in one transaction.
+        assert!(
+            cpu > 0,
+            "cpu cost must be measured (depth {})",
+            expected_depth
+        );
+        assert!(mem > 0, "mem cost must be measured");
+        // A single claim should use less than 10M instructions and 2MB.
+        assert!(
+            cpu < 10_000_000,
+            "depth {} claim used {} instructions, exceeds 10M ceiling",
+            expected_depth,
+            cpu
+        );
+        assert!(
+            mem < 2_000_000,
+            "depth {} claim used {} bytes, exceeds 2MB ceiling",
+            expected_depth,
+            mem
+        );
+
+        // Verify the claim succeeded.
+        assert_eq!(t.client().get_balance(contributor), *amount);
+    }
+
+    #[test]
+    fn claim_1024_leaves_depth_10_stays_within_budget() {
+        // 1_024 = 2^10, tree depth = 10 for a balanced tree.
+        // A single claim at depth 10 requires 10 sibling hashes.
+        measure_claim_budget(1_024, 10);
+    }
+
+    #[test]
+    fn claim_16384_leaves_depth_14_stays_within_budget() {
+        // 16_384 = 2^14, tree depth = 14 for a balanced tree.
+        // A single claim at depth 14 requires 14 sibling hashes.
+        measure_claim_budget(16_384, 14);
+    }
+
+    #[test]
+    fn repeated_claims_from_many_contributors_stay_within_budget() {
+        // Stress test: claim from many contributors sequentially and verify
+        // that the cumulative cost stays within the transaction budget.
+        // With 1_024 leaves at depth 10, claim 32 from the front.
+        let t = setup();
+        fund_vault(&t, 50_000_000);
+
+        let (root, claims) = build_large_manifest(&t.env, 1_024);
+        let total: i128 = claims.iter().map(|(_, amt, _)| amt).sum();
+        t.client().post_cycle_root(&1, &root, &total);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        // Claim from the first 32 contributors and measure cumulative cost.
+        t.env.cost_estimate().budget().reset_tracker();
+        for (contributor, amount, proof) in claims.iter().take(32) {
+            t.client()
+                .credit_claim(contributor, &1, amount, proof);
+        }
+        let cpu = t.env.cost_estimate().budget().cpu_instruction_cost();
+        let mem = t.env.cost_estimate().budget().memory_bytes_cost();
+
+        std::println!(
+            "claim_budget (32 claims from 1_024-leaf tree): cpu={} instructions, mem={} bytes",
+            cpu, mem
+        );
+
+        // 32 claims × ~200K instructions per claim = ~6.4M instructions.
+        // Stay well below 100M to allow for other contract operations.
+        assert!(cpu < 20_000_000, "32 claims used {} instructions, exceeds 20M ceiling", cpu);
+        assert!(mem < 10_000_000, "32 claims used {} bytes, exceeds 10MB ceiling", mem);
+
+        // Verify all claims succeeded.
+        for (contributor, amount, _) in claims.iter().take(32) {
+            assert_eq!(t.client().get_balance(contributor), *amount);
+        }
+    }
+}
