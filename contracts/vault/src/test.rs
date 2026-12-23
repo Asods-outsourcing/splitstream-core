@@ -695,6 +695,8 @@ mod challenge_window {
         t.client()
             .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
 
+        // Check that claims_started blocks replacement and doesn't change state.
+        let stored_before = t.client().get_cycle_info(&1).unwrap();
         let (root2, _) = build_manifest(&t.env, &[(t.admin.clone(), 200)]);
         // claims_started takes precedence even though the window has also closed.
         assert_eq!(
@@ -3272,148 +3274,236 @@ mod scale_testing {
     }
 }
 
-/// #3: configurable challenge window.
-mod configurable_challenge_window {
+mod accounting {
     use super::*;
-    use crate::types::{
-        DEFAULT_CHALLENGE_WINDOW_SECS, MAX_CHALLENGE_WINDOW_SECS, MIN_CHALLENGE_WINDOW_SECS,
-    };
 
-    const POSTED_AT: u64 = 1_000_000;
-    const WINDOW: u64 = 7_200; // 2 hours, well below the 24h default
+    /// Mock SEP-41 token contract for testing vault accounting.
+    /// Records every transfer and balance call for assertion.
+    #[contract]
+    pub struct MockTokenContract;
 
-    #[test]
-    fn default_window_is_24h_when_none() {
-        let t = setup();
-        assert_eq!(
-            t.client().get_challenge_window_secs(),
-            DEFAULT_CHALLENGE_WINDOW_SECS
-        );
-        assert_eq!(DEFAULT_CHALLENGE_WINDOW_SECS, 86_400);
-    }
+    #[contractimpl]
+    impl MockTokenContract {
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            from.require_auth();
 
-    #[test]
-    fn deployment_without_stored_window_reads_the_default() {
-        // A contract initialized before the window was configurable has no
-        // `ChallengeWindowSecs` key; it must keep enforcing 24h.
-        let t = setup_with_window(Some(WINDOW));
-        t.env.as_contract(&t.contract_id, || {
-            t.env
+            // Record transfer
+            let idx: u32 = env
                 .storage()
                 .instance()
-                .remove(&crate::storage::DataKey::ChallengeWindowSecs);
-        });
-        assert_eq!(
-            t.client().get_challenge_window_secs(),
-            DEFAULT_CHALLENGE_WINDOW_SECS
-        );
-        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
-        t.env.ledger().set_timestamp(POSTED_AT);
-        t.client().post_cycle_root(&1, &root, &100);
-        t.env.ledger().set_timestamp(POSTED_AT + WINDOW);
-        assert_eq!(
-            t.client()
-                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
-            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
-        );
-    }
-
-    #[test]
-    fn custom_window_opens_claims_at_exactly_posted_at_plus_window() {
-        let t = setup_with_window(Some(WINDOW));
-        assert_eq!(t.client().get_challenge_window_secs(), WINDOW);
-        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
-        t.env.ledger().set_timestamp(POSTED_AT);
-        t.client().post_cycle_root(&1, &root, &100);
-
-        t.env.ledger().set_timestamp(POSTED_AT + WINDOW - 1);
-        assert_eq!(
-            t.client()
-                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
-            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
-        );
-        assert!(!t.client().get_claim_context(&1, &t.admin).claims_open);
-
-        t.env.ledger().set_timestamp(POSTED_AT + WINDOW);
-        assert!(t.client().get_claim_context(&1, &t.admin).claims_open);
-        t.client()
-            .credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin));
-        assert_eq!(t.client().get_balance(&t.admin), 100);
-    }
-
-    #[test]
-    fn custom_window_closes_replacement_at_exactly_posted_at_plus_window() {
-        let t = setup_with_window(Some(WINDOW));
-        let (root, _) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
-        let (root2, _) = build_manifest(&t.env, &[(t.admin.clone(), 200)]);
-        let (root3, _) = build_manifest(&t.env, &[(t.admin.clone(), 300)]);
-
-        // Last second inside the window: replacement allowed.
-        t.env.ledger().set_timestamp(POSTED_AT);
-        t.client().post_cycle_root(&1, &root, &100);
-        t.env.ledger().set_timestamp(POSTED_AT + WINDOW - 1);
-        t.client().challenge_and_replace_root(&1, &root2, &200);
-
-        // At exactly posted_at + window it is closed (on a fresh cycle).
-        t.env.ledger().set_timestamp(POSTED_AT);
-        t.client().post_cycle_root(&2, &root, &100);
-        t.env.ledger().set_timestamp(POSTED_AT + WINDOW);
-        assert_eq!(
-            t.client().try_challenge_and_replace_root(&2, &root3, &300),
-            Err(Ok(SplitStreamError::ChallengeWindowClosed))
-        );
-    }
-
-    #[test]
-    fn longer_window_keeps_claims_closed_past_24h() {
-        let window = 3 * DEFAULT_CHALLENGE_WINDOW_SECS;
-        let t = setup_with_window(Some(window));
-        let (root, claims) = build_manifest(&t.env, &[(t.admin.clone(), 100)]);
-        t.env.ledger().set_timestamp(POSTED_AT);
-        t.client().post_cycle_root(&1, &root, &100);
-        t.env
-            .ledger()
-            .set_timestamp(POSTED_AT + DEFAULT_CHALLENGE_WINDOW_SECS);
-        assert_eq!(
-            t.client()
-                .try_credit_claim(&t.admin, &1, &100, proof_for(&claims, &t.admin)),
-            Err(Ok(SplitStreamError::ClaimsNotYetOpen))
-        );
-        let (root2, _) = build_manifest(&t.env, &[(t.admin.clone(), 200)]);
-        t.client().challenge_and_replace_root(&1, &root2, &200);
-    }
-
-    #[test]
-    fn initialize_rejects_window_out_of_bounds() {
-        for bad in [
-            0,
-            MIN_CHALLENGE_WINDOW_SECS - 1,
-            MAX_CHALLENGE_WINDOW_SECS + 1,
-        ] {
-            let env = Env::default();
-            env.mock_all_auths();
-            let admin = Address::generate(&env);
-            let token = env
-                .register_stellar_asset_contract_v2(admin.clone())
-                .address();
-            let id = env.register(SplitStreamVault, ());
-            let client = SplitStreamVaultClient::new(&env, &id);
-            assert_eq!(
-                client.try_initialize(&admin, &Address::generate(&env), &token, &Some(bad)),
-                Err(Ok(SplitStreamError::InvalidChallengeWindow)),
-                "window {bad} must be rejected"
+                .get(&Symbol::new(&env, "xfer_count"))
+                .unwrap_or(0);
+            env.storage().instance().set(
+                &Symbol::new(&env, &format!("xfer_{}", idx)),
+                &(from.clone(), to.clone(), amount),
             );
-            // Nothing was stored, so a valid initialize still succeeds.
-            client.initialize(
-                &admin,
-                &Address::generate(&env),
-                &token,
-                &Some(MAX_CHALLENGE_WINDOW_SECS),
-            );
-            assert_eq!(
-                client.get_challenge_window_secs(),
-                MAX_CHALLENGE_WINDOW_SECS
-            );
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "xfer_count"), &(idx + 1));
+
+            // Update balances
+            let from_addr_bytes = from.to_xdr(&env);
+            let to_addr_bytes = to.to_xdr(&env);
+            let from_key = Symbol::new(&env, &format!("bal_{:?}", from_addr_bytes));
+            let to_key = Symbol::new(&env, &format!("bal_{:?}", to_addr_bytes));
+
+            let from_bal: i128 = env.storage().instance().get(&from_key).unwrap_or(0);
+            let to_bal: i128 = env.storage().instance().get(&to_key).unwrap_or(0);
+
+            env.storage()
+                .instance()
+                .set(&from_key, &(from_bal - amount));
+            env.storage().instance().set(&to_key, &(to_bal + amount));
         }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            // Record balance query
+            let idx: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "balance_query_count"))
+                .unwrap_or(0);
+            env.storage().instance().set(
+                &Symbol::new(&env, &format!("bal_query_{}", idx)),
+                &id.clone(),
+            );
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "balance_query_count"), &(idx + 1));
+
+            // Return balance
+            let addr_bytes = id.to_xdr(&env);
+            let key = Symbol::new(&env, &format!("bal_{:?}", addr_bytes));
+            env.storage().instance().get(&key).unwrap_or(0)
+        }
+
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let addr_bytes = to.to_xdr(&env);
+            let key = Symbol::new(&env, &format!("bal_{:?}", addr_bytes));
+            let bal: i128 = env.storage().instance().get(&key).unwrap_or(0);
+            env.storage().instance().set(&key, &(bal + amount));
+        }
+
+        // Test inspection helpers
+        pub fn get_transfer_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "xfer_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn get_transfer(env: Env, idx: u32) -> (Address, Address, i128) {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, &format!("xfer_{}", idx)))
+                .unwrap_or_else(|| panic!("transfer {} not found", idx))
+        }
+
+        pub fn get_balance_query_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "balance_query_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn get_balance_query(env: Env, idx: u32) -> Address {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, &format!("bal_query_{}", idx)))
+                .unwrap_or_else(|| panic!("balance query {} not found", idx))
+        }
+    }
+
+    struct MockTestEnv {
+        env: Env,
+        admin: Address,
+        oracle: Address,
+        token: Address,
+        contract_id: Address,
+    }
+
+    fn setup_mock() -> MockTestEnv {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+
+        let token = env.register(MockTokenContract, ());
+        let contract_id = env.register(SplitStreamVault, ());
+        SplitStreamVaultClient::new(&env, &contract_id).initialize(&admin, &oracle, &token);
+
+        MockTestEnv {
+            env,
+            admin,
+            oracle,
+            token,
+            contract_id,
+        }
+    }
+
+    impl MockTestEnv {
+        fn client(&self) -> SplitStreamVaultClient<'_> {
+            SplitStreamVaultClient::new(&self.env, &self.contract_id)
+        }
+
+        fn token_client(&self) -> token::TokenClient<'_> {
+            token::TokenClient::new(&self.env, &self.token)
+        }
+    }
+
+    #[test]
+    fn deposit_transfers_from_caller_to_vault() {
+        let t = setup_mock();
+        let token_client = t.token_client();
+
+        token_client.mint(&t.admin, &1_000);
+
+        let admin_before = token_client.balance(&t.admin);
+        let vault_before = token_client.balance(&t.contract_id);
+
+        t.client().deposit(&t.admin, &500);
+
+        let admin_after = token_client.balance(&t.admin);
+        let vault_after = token_client.balance(&t.contract_id);
+
+        assert_eq!(admin_before - admin_after, 500);
+        assert_eq!(vault_after - vault_before, 500);
+        assert_eq!(vault_after, 500);
+    }
+
+    #[test]
+    fn withdraw_transfers_to_contributor_not_admin() {
+        let t = setup_mock();
+        let contributor = Address::generate(&t.env);
+        let token_client = t.token_client();
+
+        token_client.mint(&t.admin, &10_000);
+        t.client().deposit(&t.admin, &10_000);
+
+        let (root, claims) =
+            build_manifest(&t.env, &[(contributor.clone(), 1_000), (t.admin.clone(), 9_000)]);
+        t.client().post_cycle_root(&1, &root, &10_000);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+        t.client()
+            .credit_claim(&contributor, &1, &1_000, proof_for(&claims, &contributor));
+
+        let contrib_before = token_client.balance(&contributor);
+        let admin_before = token_client.balance(&t.admin);
+        let vault_before = token_client.balance(&t.contract_id);
+
+        t.client().withdraw(&contributor);
+
+        let contrib_after = token_client.balance(&contributor);
+        let admin_after = token_client.balance(&t.admin);
+        let vault_after = token_client.balance(&t.contract_id);
+
+        assert_eq!(contrib_after - contrib_before, 1_000);
+        assert_eq!(admin_after, admin_before);
+        assert_eq!(vault_before - vault_after, 1_000);
+    }
+
+    #[test]
+    fn get_available_funds_reads_vault_balance() {
+        let t = setup_mock();
+        let token_client = t.token_client();
+
+        token_client.mint(&t.admin, &10_000);
+        t.client().deposit(&t.admin, &10_000);
+
+        let available = t.client().get_available_funds();
+        let vault_balance = token_client.balance(&t.contract_id);
+
+        assert_eq!(available, vault_balance);
+    }
+
+    #[test]
+    fn accounting_deposit_and_withdraw_integration() {
+        let t = setup_mock();
+        let alice = Address::generate(&t.env);
+        let bob = Address::generate(&t.env);
+        let token_client = t.token_client();
+
+        token_client.mint(&t.admin, &10_000);
+        t.client().deposit(&t.admin, &5_000);
+
+        let (root, claims) = build_manifest(
+            &t.env,
+            &[(alice.clone(), 2_000), (bob.clone(), 3_000)],
+        );
+        t.client().post_cycle_root(&1, &root, &5_000);
+        t.env.ledger().set_timestamp(CHALLENGE_WINDOW_SECS);
+
+        t.client()
+            .credit_claim(&alice, &1, &2_000, proof_for(&claims, &alice));
+        t.client()
+            .credit_claim(&bob, &1, &3_000, proof_for(&claims, &bob));
+
+        t.client().withdraw(&alice);
+        t.client().withdraw(&bob);
+
+        assert_eq!(token_client.balance(&t.contract_id), 0);
+        assert_eq!(token_client.balance(&alice), 2_000);
+        assert_eq!(token_client.balance(&bob), 3_000);
+        assert_eq!(token_client.balance(&t.admin), 5_000);
     }
 }
