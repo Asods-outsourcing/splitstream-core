@@ -1894,7 +1894,7 @@ mod claim_budget {
         build_manifest(env, &entries)
     }
     /// Measure and verify budget for claiming from a large tree.
-    fn measure_claim_budget(leaf_count: usize, expected_depth: usize) {
+    fn measure_claim_budget(leaf_count: usize, expected_depth: u32) {
         let t = setup();
         fund_vault(&t, 10_000_000);
         let (root, claims) = build_large_manifest(&t.env, leaf_count);
