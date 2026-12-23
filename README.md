@@ -57,13 +57,16 @@ full cross-repo design is on the
 
 ## The challenge-window mechanism
 
-A posted cycle root is **not immediately claimable**. Maintainers have a fixed
-24-hour window (`CHALLENGE_WINDOW_SECS = 86_400`) to catch a bad points
+A posted cycle root is **not immediately claimable**. Maintainers have a
+challenge window — 24 hours by default (`DEFAULT_CHALLENGE_WINDOW_SECS = 86_400`),
+configurable once at `initialize` — to catch a bad points
 calculation and correct it on-chain, **once**, via
 `challenge_and_replace_root` — before any contributor can extract funds against
 it. Once the first claim succeeds, the root is final: replacement is rejected
-after `claims_started` is set, and the window itself is bounded to 24h from the
-original post (replacement never restarts it).
+after `claims_started` is set, and the window itself is bounded to one window
+length from the original post (replacement never restarts it). If a root is
+disputed, follow the
+[disputed root runbook](SECURITY.md#incident-response-disputed-root).
 
 ## Documentation
 
@@ -121,14 +124,14 @@ to `main`, plus a `python script tests` job
 
 ## Storage design
 
-`Admin`, `Oracle`, `Token`, `SweepTimelock`, `CreditedTotal` and
-`VestingReserved` live in **instance** storage; the instance TTL is bumped on
-*every* state-changing entry point, not just the admin-gated ones, because a
-lapsed instance is unreachable at all. `CycleData`, `CycleClaimed`,
-`CycleClaimedTotal`, `Balance`, `FixedShares`, `Vesting` and `SweepRequest`
-live in **persistent** storage; every write extends the entry TTL in the same
-call (`storage::bump_persistent`) — a missing `extend_ttl` is the classic
-Soroban bug where accounting silently expires.
+`Admin`, `Oracle`, `Token`, `SweepTimelock`, `CreditedTotal`,
+`VestingReserved` and `DepositsPaused` live in **instance** storage; the
+instance TTL is bumped on *every* state-changing entry point, not just the
+admin-gated ones, because a lapsed instance is unreachable at all. `CycleData`,
+`CycleClaimed`, `CycleClaimedTotal`, `Balance`, `FixedShares`, `Vesting`,
+`SweepRequest` and `PendingAdmin` live in **persistent** storage; every write
+extends the entry TTL in the same call (`storage::bump_persistent`) — a missing
+`extend_ttl` is the classic Soroban bug where accounting silently expires.
 
 `CreditedTotal` and `VestingReserved` are the vault's **liability ledger**: they
 track everything it owes contributors (outstanding pull-payment balances plus
@@ -140,27 +143,36 @@ line, so an admin sweep can never strand a claim the vault already owes. See
 
 | Function | Auth | Purpose |
 |---|---|---|
-| `initialize(admin, oracle, token)` | admin | One-time setup; stores admin/oracle/SEP-41 token. |
+| `initialize(admin, oracle, token, challenge_window_secs)` | admin | One-time setup; stores admin/oracle/SEP-41 token and the challenge window. `challenge_window_secs` is `Option<u64>`: `None` keeps the 24h default; a value outside 3,600–2,592,000 (1h–30d) returns `InvalidChallengeWindow` (28). |
 | `deposit(from, amount)` | from | Pulls `amount` of the token into the vault. |
 | `post_cycle_root(cycle_id, root, total_amount)` | oracle | Posts a payout-manifest root; one post per cycle. |
 | `challenge_and_replace_root(cycle_id, new_root, new_total_amount)` | admin | Replaces the root within the dispute window (once). |
-| `credit_claim(contributor, cycle_id, amount, proof)` | contributor | Verifies the Merkle proof and credits the claimable balance. |
+| `credit_claim(contributor, cycle_id, amount, proof)` | contributor | Verifies the Merkle proof and credits the claimable balance; returns the credited `i128`. |
 | `withdraw(contributor)` | contributor | Pays out the claimable balance (checks-effects-interactions). |
 | `configure_fixed_shares(shares)` | admin | Sets the bps split list (must sum to 10_000, at most `MAX_FIXED_SHARES = 32` recipients; over the cap returns `TooManyFixedShares`). |
-| `distribute_fixed(amount)` | oracle | Credits each recipient `amount * bps / 10_000`. |
-| `admin_distribute_fixed(amount)` | admin | Manual distribution; same body/events as `distribute_fixed`. |
+| `distribute_fixed(caller, amount)` | admin or oracle (`caller`) | Credits each recipient `amount * bps / 10_000`. `caller` must be the admin or the oracle and must authorize; any other address gets `Unauthorized`. |
 | `create_vesting(contributor, total, duration_ledgers)` | admin | Creates/re-creates a linear vesting schedule (preserves `claimed`). |
 | `claim_vested(contributor)` | contributor | Claims newly vested tokens, transferring them directly. |
 | `request_sweep(to, amount)` | admin | Registers a sweep request, starting the configured timelock (default 72h; captured into the request). |
 | `execute_sweep()` | admin | Executes the sweep once the request's timelock has elapsed. |
 | `cancel_sweep()` | admin | Clears a pending sweep request (idempotent); emits `sweep_cancelled(to, amount)` only when one existed. |
 | `set_sweep_timelock(secs)` | admin | Updates the sweep timelock (24h floor, `MIN_SWEEP_TIMELOCK_SECS = 86_400`; below it returns `SweepTimelockTooShort`). Pending requests keep their original timelock. |
+| `set_oracle(new_oracle)` | admin | Rotates the oracle key; emits `oracle_changed` and immediately revokes the old oracle. |
+| `transfer_admin(new_admin)` | admin | Starts a two-step admin handover by recording the pending admin. |
+| `accept_admin()` | pending admin | Accepts a pending handover; swaps the admin, clears the pending entry, emits `admin_transfer_accepted`. |
+| `set_deposits_paused(paused)` | admin | Incident switch: pauses/unpauses new deposits; claims, withdrawals, vesting and sweeps keep working. |
 | `get_balance(contributor)` / `get_cycle_info(cycle_id)` / `has_claimed(cycle_id, contributor)` / `get_vesting(contributor)` / `get_fixed_shares()` | — | Read-only views. |
+| `get_sweep_request()` | — | Pending sweep request (`to`, `amount`, `requested_at`, `timelock_secs`) or `None`. |
 | `get_sweep_timelock()` | — | Configured sweep timelock in seconds (72h default). |
 | `get_metadata()` | — | Compile-time contract identity: `name` (`"SplitStreamVault"`), `version` (semantic version, shared with `get_version()`), `author`. No storage, no TTL bump. |
+| `get_vesting_remaining(contributor)` / `get_fixed_share(recipient)` | — | Read-only lookups: `total - claimed` (0 with no schedule) and a recipient's basis points (`None` when unconfigured or absent). |
+| `get_challenge_window_secs()` | — | Challenge window in seconds; 86,400 when the vault never stored one (deployments from before this setting). |
+| `get_admin()` / `get_oracle()` | — | Stored admin and oracle addresses; `NotInitialized` (1) before `initialize`. |
 | `get_total_credited()` / `get_vesting_reserved()` | — | Outstanding liabilities: credited balances and unvested schedule remaining. |
 | `get_liabilities()` | — | Both liabilities and their saturating `total` in one read-only call. |
 | `get_available_funds()` | — | Tokens the vault holds above its liabilities — the maximum a sweep can move. |
+| `get_next_sweep_at()` | — | Earliest timestamp the pending sweep can execute; `None` when nothing is pending. |
+| `get_version()` | — | Contract version packed as `(major << 16) | (minor << 8) | patch`. |
 
 The [contract reference](https://splitstream-labs.github.io/splitstream-core/core/contract-reference/)
 documents every parameter, event, and error discriminant, including the
@@ -198,7 +210,7 @@ contracts/vault/src/
 ├── errors.rs      # #[contracterror] SplitStreamError
 ├── merkle.rs      # leaf hashing + sorted-pair proof verification
 ├── claims.rs      # credit_claim, withdraw
-├── fixed_split.rs # configure_fixed_shares, distribute_fixed, admin_distribute_fixed
+├── fixed_split.rs # configure_fixed_shares, distribute_fixed
 ├── vesting.rs     # create_vesting, claim_vested
 ├── sweep.rs       # request/execute/cancel sweep, set_sweep_timelock
 └── test.rs        # one test module per feature
@@ -240,19 +252,37 @@ Each decision is recorded as an ADR: [pull payments](docs/adr/0001-pull-payments
   `sweep_timelock_changed(old, new)`. Each request captures the timelock in
   force when it was made, so lowering the setting never shortens a pending
   request's remaining wait.
+- **The challenge window is set once, at `initialize`.** `initialize` takes
+  `challenge_window_secs: Option<u64>`; `None` keeps
+  `DEFAULT_CHALLENGE_WINDOW_SECS = 86_400` (24h), and an explicit value must lie
+  between `MIN_CHALLENGE_WINDOW_SECS = 3_600` (1h) and
+  `MAX_CHALLENGE_WINDOW_SECS = 2_592_000` (30d), or the call fails with
+  `InvalidChallengeWindow` (28). There is no setter: changing the window after
+  roots are posted would move live claim deadlines. A vault deployed before the
+  setting existed has no stored value and reads 24h, so its behaviour is
+  unchanged. Below 1h a maintainer cannot realistically review a root; above
+  30d contributors wait longer than a payout cycle.
 - **`SweepRequest` is persistent, not temporary.** Temporary entries have a
   Mainnet max TTL of 17,280 ledgers (~1 day), shorter than the 72-hour sweep
   timelock — a request there would expire before it could execute.
-- **`distribute_fixed` is split into two auth-gated functions.** The SDK's
-  22.x auth rework removed `current_contract_invoker` (the caller-introspection
-  API), and a failed `require_auth` aborts the invocation, so an
-  "admin OR oracle" check cannot be expressed in one function. `distribute_fixed`
-  is oracle-gated (the automated trigger); `admin_distribute_fixed` is the
-  admin-gated manual twin. Both delegate to one shared internal body, so they
-  can never drift.
+- **`distribute_fixed` takes the caller as an argument.** The SDK has no
+  caller-introspection API, and a failed `require_auth` aborts the invocation,
+  so the contract cannot try the oracle and fall back to the admin. Instead the
+  caller names itself: `distribute_fixed(caller, amount)` rejects any address
+  that is neither the admin nor the oracle with `Unauthorized`, then requires
+  `caller`'s own authorization. One function serves the automated (oracle) and
+  manual (admin) triggers (ADR 0005, which supersedes ADR 0003's two-function
+  split).
 - **`claim_vested` with no schedule returns `NoVestingSchedule`** (error 17) —
   a dedicated variant so downstream SDKs can distinguish "no schedule" from
   "no balance".
+- **`credit_claim` returns the credited amount.** The return type is
+  `Result<i128, SplitStreamError>`; the `claim_credited` event and every error
+  path are unchanged. The change is additive for callers (ignoring the return
+  value still works) and is recorded in the CHANGELOG.
+- **Read-only views never touch TTL or events.** `get_vesting_remaining`,
+  `get_fixed_share`, `get_admin` and `get_oracle` only read stored state;
+  `get_admin`/`get_oracle` return `NotInitialized` (1) before `initialize`.
 - **Event topic names are full `Symbol`s** (e.g. `"claim_credited"`,
   `"cycle_root_replaced"`) via the (deprecated-but-supported)
   `Events::publish` API, preserving the frozen topic names from the spec.
