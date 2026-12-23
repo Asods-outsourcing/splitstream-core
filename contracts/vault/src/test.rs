@@ -1297,7 +1297,7 @@ mod fixed_vesting_sweep {
         fund_vault(&t, 10_000);
         let shares = vec![&t.env, (t.admin.clone(), 10_000_u32)];
         t.client().configure_fixed_shares(&shares);
-        t.client().distribute_fixed(&1_000);
+        t.client().distribute_fixed(&t.oracle, &1_000);
 
         // Request a sweep of more than available free funds.
         t.env.ledger().set_timestamp(1_000_000);
@@ -1347,7 +1347,7 @@ mod fixed_vesting_sweep {
         );
     }
 }
-mod solvency {
+mod sweep_address_validation {
     use super::*;
 
     #[test]
